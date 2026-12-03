@@ -1,0 +1,10 @@
+# Single run, for M0:  python -m src.train_toy --config configs/toy/smoke.yaml --out results/smoke/run.jsonl
+method: lora_pro
+optimizer: sgd
+lr: 0.5
+rank: 8
+alpha: 8
+steps: 200
+diag_every: 50
+d: 64
+r_star: 4

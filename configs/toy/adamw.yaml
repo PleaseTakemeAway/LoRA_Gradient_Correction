@@ -1,0 +1,17 @@
+# Corrected gradients fed to AdamW, plus the paper's Algorithm 2 (moments on the equivalent gradient).
+name: toy_adamw
+entry: toy
+select: {metric: val_loss, mode: min}
+curve: {key: delta_err, log: true, tol: 0.01}
+stage1_seed: 0
+stage2_seeds: [0, 1, 2]
+base: {d: 64, r_star: 4, rank: 8, alpha: 8, delta: 1.0e-6, optimizer: adamw, batch_size: 0, steps: 300,
+       noise: 0.001, sv_decay: 10, x_cond: 1, diag_every: 10, eval_every: 5, log_every: 5}
+grid: {sv_decay: [10, 100], rank: [4, 8]}
+methods:
+  vanilla:         {lr: [0.001, 0.00316, 0.01, 0.0316, 0.1]}
+  lora_plus:       {lr: [0.001, 0.00316, 0.01, 0.0316, 0.1], lr_ratio: 16}
+  scaled_gd:       {lr: [0.001, 0.00316, 0.01, 0.0316, 0.1]}
+  lora_pro:        {lr: [0.001, 0.00316, 0.01, 0.0316, 0.1]}
+  lora_pro_x:      {lr: [0.001, 0.00316, 0.01, 0.0316, 0.1]}
+  lora_pro_eqadam: {lr: [0.001, 0.00316, 0.01, 0.0316, 0.1]}

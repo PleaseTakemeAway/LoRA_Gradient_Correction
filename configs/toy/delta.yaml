@@ -1,0 +1,23 @@
+# Damping sensitivity. Labels are method@delta.
+name: toy_delta
+entry: toy
+select: {metric: val_loss, mode: min}
+curve: {key: delta_err, log: true, tol: 0.01}
+stage1_seed: 0
+stage2_seeds: [0, 1, 2]
+base: {d: 64, r_star: 4, rank: 8, alpha: 8, delta: 1.0e-6, optimizer: sgd, batch_size: 0, steps: 300,
+       noise: 0.001, sv_decay: 10, x_cond: 1, diag_every: 10, eval_every: 5, log_every: 5}
+grid: {rank: [4, 16], init: [b_zero, both_small]}
+methods:
+  scaled_gd@1.0e-12: {method: scaled_gd, delta: 1.0e-12, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  scaled_gd@1.0e-9: {method: scaled_gd, delta: 1.0e-9, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  scaled_gd@1.0e-6: {method: scaled_gd, delta: 1.0e-6, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  scaled_gd@1.0e-3: {method: scaled_gd, delta: 1.0e-3, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  scaled_gd@1.0e-1: {method: scaled_gd, delta: 1.0e-1, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  scaled_gd@1.0: {method: scaled_gd, delta: 1.0, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  lora_pro@1.0e-12: {method: lora_pro, delta: 1.0e-12, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  lora_pro@1.0e-9: {method: lora_pro, delta: 1.0e-9, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  lora_pro@1.0e-6: {method: lora_pro, delta: 1.0e-6, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  lora_pro@1.0e-3: {method: lora_pro, delta: 1.0e-3, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  lora_pro@1.0e-1: {method: lora_pro, delta: 1.0e-1, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
+  lora_pro@1.0: {method: lora_pro, delta: 1.0, lr: [0.0316, 0.1, 0.316, 1.0, 3.16]}
