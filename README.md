@@ -3,7 +3,7 @@
 LoRA gradient 보정 방법(vanilla / LoRA+ / scaled GD / LoRA-Pro) 비교. 방법 간 차이는 `src/correct.py`의
 gradient 변환 함수 하나에만 있고, 모델·데이터·optimizer·scheduler 코드는 모두 공유한다.
 
-상태 (2026-12-03): M0–M2 완료. M3 재현 pilot 완료. M4(GLUE sweep)는 실행 중이며 이 문서의 GLUE 표는 아직 비어 있다.
+상태 (2026-12-03): M0–M5 완료. GLUE sweep 320 run(r=8 160, rank 축 160) 누락 0. M3(vanilla 재현)은 RTE·CoLA에서 부분 미달.
 
 ## 설치
 
@@ -132,7 +132,28 @@ MRPC, STS-B는 1점 안팎이고 CoLA는 5.6점, RTE는 11점 낮다. 논문 수
 이 repo는 train의 10%를 validation으로 떼고, 학습 step이 논문보다 짧고(CoLA 약 21 epoch), LR 하나만 돌렸다.
 RTE의 차이가 어디서 오는지는 확인하지 않았다. 따라서 M3의 통과 기준은 MRPC·STS-B에서만 충족했다.
 
-본 sweep 결과: (실행 중) `results/glue_main/summary.md`, rank 축은 `results/glue_rank/summary.md`.
+본 sweep 결과 (stage 2: 선택된 LR × seed 3개, test는 종료 시 1회만 읽음, 평균 ± 표준편차 ×100). 전체 표와 진단은 `results/slides/slides.md`, `results/glue_main/summary.md`, `results/glue_rank/summary.md`.
+
+| task | rank | vanilla | lora_plus | scaled_gd | lora_pro | lora_pro_eqadam |
+|---|---|---|---|---|---|---|
+| cola | 8 | 59.5 ± 0.6 | 60.2 ± 1.4 | 59.2 ± 0.8 | 59.0 ± 0.5 | 59.8 ± 0.7 |
+| rte | 8 | 76.3 ± 2.6 | 74.8 ± 0.8 | 76.5 ± 0.4 | 76.5 ± 1.6 | 76.2 ± 1.7 |
+| mrpc | 2 | 87.9 ± 1.2 | 87.8 ± 1.5 | 87.8 ± 0.7 | 88.0 ± 1.3 | 87.7 ± 1.2 |
+| mrpc | 8 | 88.6 ± 0.9 | 88.1 ± 0.8 | 87.4 ± 0.3 | 87.4 ± 0.7 | 88.3 ± 0.5 |
+| mrpc | 32 | 88.3 ± 0.5 | 88.0 ± 1.3 | 87.9 ± 0.7 | 88.2 ± 0.7 | 88.3 ± 0.7 |
+| stsb | 2 | 90.2 ± 0.3 | 90.0 ± 0.2 | 90.4 ± 0.2 | 90.5 ± 0.3 | 90.5 ± 0.0 |
+| stsb | 8 | 90.1 ± 0.2 | 90.5 ± 0.0 | 90.4 ± 0.6 | 90.6 ± 0.1 | 90.2 ± 0.3 |
+| stsb | 32 | 90.6 ± 0.2 | 90.7 ± 0.1 | 90.8 ± 0.2 | 90.3 ± 0.1 | 90.9 ± 0.2 |
+
+요약:
+
+- 최종 성능: 어떤 보정 방법도 vanilla 대비 seed 편차를 넘는 일관된 이득이 없다. STS-B에서 +0.2~0.5점 경향, MRPC r=8에서는 scaled_gd·lora_pro가 −1.1점.
+- 같은 iterate에서의 정렬: cos(G, G~)가 vanilla 0.17–0.27 → scaled_gd·lora_pro 0.23–0.52로 오르고 rank가 클수록 차이가 커진다(MRPC r=2 +0.03, r=32 +0.25). lora_pro의 오차는 rank-r 한계(irreducible)와 일치한다. LoRA+는 vanilla보다 낮다(0.09–0.14).
+- AdamW step 이후 실제 ΔW: 모든 방법에서 cos 0.02–0.12. 순서는 유지되나(eqadam > lora_pro ≈ scaled_gd > vanilla) 절대값이 작다.
+- ΔP–ΔE 상관(96점): Spearman −0.06 ~ +0.01. 정렬 개선이 성능 개선을 설명하지 못한다.
+- LR grid 가장자리 선택 9건(STS-B 위주, `selection.json`의 `at_grid_edge`): 해당 셀은 grid를 넓히면 값이 바뀔 수 있다.
+
+재생성: `python scripts/analyze_slides.py results/glue_main results/glue_rank`
 
 ## 한계
 
