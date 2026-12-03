@@ -40,7 +40,7 @@ def run(cfg: RunConfig, out_path):
                 "delta_err": ((layer.delta_weight() - P["Delta"]).norm() / dnorm).item()}
 
     log.log("eval", step=0, time=0.0, **evaluate())
-    diverged, loss_val = False, float("nan")
+    diverged, loss_val, val_hist = False, float("nan"), []
     for step in range(1, cfg.steps + 1):
         diag = cfg.diag_every > 0 and (step == 1 or step % cfg.diag_every == 0)
         if bs >= n:
@@ -67,11 +67,16 @@ def run(cfg: RunConfig, out_path):
         if step % cfg.log_every == 0 or step == 1:
             log.log("step", step=step, loss=loss_val, time=timer.total)
         if step % cfg.eval_every == 0 or step == cfg.steps:
-            log.log("eval", step=step, time=timer.total, **evaluate())
+            ev = evaluate()
+            val_hist.append(ev["val_loss"])
+            log.log("eval", step=step, time=timer.total, **ev)
     ev = evaluate()
+    # Mean log10 validation loss over the whole run: rewards speed, so learning
+    # rates that all end on the noise floor are not tied.
+    ev["val_logauc"] = sum(math.log10(max(v, 1e-300)) for v in val_hist) / max(len(val_hist), 1)
     if not all(math.isfinite(v) for v in ev.values()):
         diverged = True
-    final = {"val_loss": float("inf"), "delta_err": float("inf")} if diverged else ev
+    final = {"val_loss": float("inf"), "delta_err": float("inf"), "val_logauc": float("inf")} if diverged else ev
     log.log("final", step=step, diverged=diverged, last_train_loss=loss_val,
             sec_per_step=timer.mean, peak_mem_mb=peak_memory_mb(dev), **final)
     log.close()

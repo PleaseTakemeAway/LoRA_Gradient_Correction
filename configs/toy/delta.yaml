@@ -1,7 +1,8 @@
 # Damping sensitivity. Labels are method@delta.
 name: toy_delta
 entry: toy
-select: {metric: val_loss, mode: min}
+select: {metric: val_logauc, mode: min}
+report: [val_loss, delta_err]
 curve: {key: delta_err, log: true, tol: 0.01}
 stage1_seed: 0
 stage2_seeds: [0, 1, 2]
