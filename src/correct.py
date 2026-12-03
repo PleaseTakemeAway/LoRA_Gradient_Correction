@@ -26,46 +26,41 @@ def equivalent_gradient(A, B, s, gA, gB):
     return s * (B @ gA + gB @ A)
 
 
-def _gram_inverses(A, B, delta):
-    """(B^T B + delta I)^-1 and (A A^T + delta I)^-1 in float64.
-
-    The r x r factorisations run on the CPU: GPU dense solvers cost about a
-    millisecond per call whatever the size, which for dozens of layers would
-    dominate the step. Only the two r x r matrices cross the device boundary."""
-    A64, B64 = A.double(), B.double()
-    I = torch.eye(A.shape[0], dtype=torch.float64)
-    P = (B64.T @ B64).cpu() + delta * I
-    Q = (A64 @ A64.T).cpu() + delta * I
-    Pi, Qi = torch.linalg.inv(P), torch.linalg.inv(Q)
-    return P, Q, Pi.to(A.device), Qi.to(A.device)
+def _gram_inverses(A64, B64, delta):
+    """B^T B + delta I, A A^T + delta I and their inverses (float64, r x r).
+    inv_ex with check_errors=False never forces a host/device synchronisation."""
+    I = torch.eye(A64.shape[-2], device=A64.device, dtype=torch.float64)
+    P = B64.mT @ B64 + delta * I
+    Q = A64 @ A64.mT + delta * I
+    return P, Q, torch.linalg.inv_ex(P).inverse, torch.linalg.inv_ex(Q).inverse
 
 
 def solve_sylvester_psd(P, Q, C):
     """Solve P X + X Q = C for symmetric positive definite P, Q (r x r)."""
     lp, U = torch.linalg.eigh(P)
     lq, V = torch.linalg.eigh(Q)
-    return U @ ((U.T @ C @ V) / (lp[:, None] + lq[None, :])) @ V.T
+    return U @ ((U.mT @ C @ V) / (lp[..., :, None] + lq[..., None, :])) @ V.mT
 
 
 def _lora_pro(A, B, s, gA, gB, delta, project=True, sylvester=False):
     """Thm 2.1 (X = 0) and optionally Thm 2.3 (X from the Sylvester equation).
     project=False drops the (I - P_B) factor, which gives scaled GD."""
-    P, Q, Pi, Qi = _gram_inverses(A, B, delta)
-    B64, A64 = B.double(), A.double()
+    A64, B64 = A.double(), B.double()
+    P, Q, Pi, Qi = _gram_inverses(A64, B64, delta)
     nA = Pi @ gA.double() / s**2
     nB = gB.double() @ Qi / s**2
     if project:
-        nB = nB - B64 @ (Pi @ (B64.T @ nB))
+        nB = nB - B64 @ (Pi @ (B64.mT @ nB))
     if sylvester:
-        C = -(nA @ A64.T).cpu()                          # rhs = -(1/s^2)(B^T B)^-1 gA A^T
-        X = solve_sylvester_psd(P, Q, C).to(A.device)
+        X = solve_sylvester_psd(P, Q, -(nA @ A64.mT))    # rhs = -(1/s^2)(B^T B)^-1 gA A^T
         nA = nA + X @ A64
         nB = nB - B64 @ X
     return nA.to(gA.dtype), nB.to(gB.dtype)
 
 
 def corrected_grads(A, B, s, gA, gB, method, delta, state=None, betas=(0.9, 0.999), eps=1e-8):
-    """Pure function: (A, B, s, raw gA, raw gB) -> (new gA, new gB)."""
+    """Pure function: (A, B, s, raw gA, raw gB) -> (new gA, new gB).
+    Every tensor may carry leading batch dimensions (a stack of layers)."""
     if method in ("vanilla", "lora_plus"):
         return gA, gB
     if method == "scaled_gd":
@@ -76,7 +71,7 @@ def corrected_grads(A, B, s, gA, gB, method, delta, state=None, betas=(0.9, 0.99
         return _lora_pro(A, B, s, gA, gB, delta, sylvester=True)
     if method == "lora_pro_eqadam":
         # Algorithm 2. Moments live on the full m x n equivalent gradient.
-        assert state is not None, "lora_pro_eqadam needs a per-layer state dict"
+        assert state is not None, "lora_pro_eqadam needs a state dict"
         nA, nB = _lora_pro(A, B, s, gA, gB, delta)
         gt = equivalent_gradient(A, B, s, nA, nB)
         if "m" not in state:
@@ -88,17 +83,28 @@ def corrected_grads(A, B, s, gA, gB, method, delta, state=None, betas=(0.9, 0.99
         mhat = state["m"] / (1 - b1 ** state["t"])
         vhat = state["v"] / (1 - b2 ** state["t"])
         g_adam = mhat / (vhat.sqrt() + eps)
-        return _lora_pro(A, B, s, s * B.T @ g_adam, s * g_adam @ A.T, delta, sylvester=True)
+        return _lora_pro(A, B, s, s * B.mT @ g_adam, s * g_adam @ A.mT, delta, sylvester=True)
     raise ValueError(method)
 
 
 @torch.no_grad()
-def correct_(layer, method, delta, state=None):
-    """In-place transform of layer.A.grad / layer.B.grad. Call between
-    backward() and optimizer.step()."""
+def correct_(layers, method, delta, state=None):
+    """In-place transform of A.grad / B.grad of every layer. Call between
+    backward() and optimizer.step().
+
+    Layers of equal shape and scale are stacked and corrected in one batched
+    call, so the cost is a handful of GPU kernels however many layers there are.
+    `state` (a dict owned by the caller) is only used by lora_pro_eqadam."""
     if method in ("vanilla", "lora_plus"):
         return
-    A, B = layer.A, layer.B
-    nA, nB = corrected_grads(A, B, layer.scale, A.grad, B.grad, method, delta, state)
-    A.grad.copy_(nA)
-    B.grad.copy_(nB)
+    groups = {}
+    for l in layers:
+        groups.setdefault((tuple(l.A.shape), tuple(l.B.shape), l.scale), []).append(l)
+    for key, ls in groups.items():
+        A, B = torch.stack([l.A for l in ls]), torch.stack([l.B for l in ls])
+        gA, gB = torch.stack([l.A.grad for l in ls]), torch.stack([l.B.grad for l in ls])
+        st = None if state is None else state.setdefault(key, {})
+        nA, nB = corrected_grads(A, B, key[2], gA, gB, method, delta, st)
+        for i, l in enumerate(ls):
+            l.A.grad.copy_(nA[i])
+            l.B.grad.copy_(nB[i])

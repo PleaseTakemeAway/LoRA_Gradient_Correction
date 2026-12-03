@@ -132,8 +132,12 @@ def main(out):
     cmap = plt.get_cmap("tab10" if len(labels) <= 10 else "tab20")
     color = {lab: cmap(i) for i, lab in enumerate(labels)}
     for xkey, fname in (("step", "curves_step.png"), ("time", "curves_time.png")):
-        fig, axes = plt.subplots(1, len(setting_ids), figsize=(4.2 * len(setting_ids), 3.6), squeeze=False)
-        for ax, sid in zip(axes[0], setting_ids):
+        ncol = min(3, len(setting_ids))
+        nrow = -(-len(setting_ids) // ncol)
+        fig, axes = plt.subplots(nrow, ncol, figsize=(4.6 * ncol, 3.5 * nrow), squeeze=False)
+        for ax in axes.flat[len(setting_ids):]:
+            ax.axis("off")
+        for ax, sid in zip(axes.flat, setting_ids):
             for lab in labels:
                 rs = [r for r in s2 if r["setting"] == sid and r["label"] == lab and r["rows"]]
                 x, y = mean_curve([series(r["rows"], "eval", curve["key"], xkey) for r in rs])

@@ -25,7 +25,7 @@ def run(cfg: RunConfig, out_path):
     with torch.no_grad():
         base.weight.copy_(P["W0"])
     layer = LoRALinear(base, cfg.rank, cfg.alpha, cfg.init)
-    layers, states = [layer], [{}]
+    layers, states = [layer], {}
     opt = build_lora_optimizer(cfg, layers)
     log = JsonlLogger(out_path, cfg)
     timer = StepTimer(dev)

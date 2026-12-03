@@ -5,7 +5,7 @@ import json
 import pytest
 import torch
 
-from src.correct import corrected_grads, equivalent_gradient, solve_sylvester_psd
+from src.correct import correct_, corrected_grads, equivalent_gradient, solve_sylvester_psd
 from src.lora import LoRALinear
 from src.train_toy import run
 from src.utils import RunConfig
@@ -134,6 +134,22 @@ def test_5c_eqadam_first_step():
     sg = torch.sign(gt)
     assert st["t"] == 1
     assert close(equivalent_gradient(A, B, S, nA, nB), PB @ sg + sg @ PA - PB @ sg @ PA)
+
+
+@pytest.mark.parametrize("method", ["scaled_gd", "lora_pro", "lora_pro_x", "lora_pro_eqadam"])
+def test_5d_batched_equals_per_layer(method):
+    """correct_ stacks layers; the result must equal correcting each layer alone."""
+    torch.manual_seed(0)
+    layers = [LoRALinear(torch.nn.Linear(N, M), R, S * R, init="both_small") for _ in range(4)]
+    expect = []
+    for l in layers:
+        with torch.no_grad():
+            l.A.normal_(); l.B.normal_()
+        l.A.grad, l.B.grad = torch.randn_like(l.A), torch.randn_like(l.B)
+        expect.append(corrected_grads(l.A.detach(), l.B.detach(), l.scale, l.A.grad, l.B.grad, method, 1e-6, {}))
+    correct_(layers, method, 1e-6, {})
+    for l, (eA, eB) in zip(layers, expect):
+        assert close(l.A.grad, eA) and close(l.B.grad, eB)
 
 
 @pytest.mark.parametrize("method,opt", [("vanilla", "sgd"), ("lora_pro", "sgd"), ("scaled_gd", "adamw"),

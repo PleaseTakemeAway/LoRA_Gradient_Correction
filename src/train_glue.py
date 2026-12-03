@@ -71,7 +71,7 @@ def score(metric, pred, gold):
 
 def run(cfg: RunConfig, out_path):
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
-    torch.set_num_threads(1)   # the r x r CPU algebra is much slower with many threads
+    torch.set_num_threads(1)
     set_seed(cfg.seed)
     dev = cfg.device
     _, n_labels, metric = TASKS[cfg.task]
@@ -83,7 +83,7 @@ def run(cfg: RunConfig, out_path):
     head = [p for n, p in model.named_parameters() if n.startswith("classifier")]
     for p in head:
         p.requires_grad_(True)
-    states = [{} for _ in layers]
+    states = {}
     opt = build_lora_optimizer(cfg, layers)
     opt_head = torch.optim.AdamW(head, lr=cfg.head_lr, weight_decay=0.0)
     warm = int(cfg.warmup_ratio * cfg.steps)

@@ -42,9 +42,12 @@ def layer_diagnostics(layer, delta) -> dict:
     A, B, s = layer.A.detach().double(), layer.B.detach().double(), layer.scale
     g, gA, gB = layer.weight.grad.double(), layer.A.grad.double(), layer.B.grad.double()
     out = {}
-    # chain rule consistency: the logged g really is the g behind gA, gB
-    out["chain_err_A"] = ((gA - s * B.T @ g).norm() / gA.norm().clamp_min(1e-300)).item()
-    out["chain_err_B"] = ((gB - s * g @ A.T).norm() / gB.norm().clamp_min(1e-300)).item()
+    # chain rule consistency: the logged g really is the g behind gA, gB.
+    # Normalised by s|B||g| (resp. s|g||A|), the size of the terms, not by |gA|:
+    # at a stationary point gA = s B^T g cancels to ~0 and a ratio to |gA| is noise.
+    tiny = 1e-300
+    out["chain_err_A"] = ((gA - s * B.T @ g).norm() / (s * B.norm() * g.norm()).clamp_min(tiny)).item()
+    out["chain_err_B"] = ((gB - s * g @ A.T).norm() / (s * g.norm() * A.norm()).clamp_min(tiny)).item()
     # alignment of each method's equivalent gradient with g, through the real code path
     for m in DIAG_METHODS:
         nA, nB = corrected_grads(A, B, s, gA, gB, m, delta)

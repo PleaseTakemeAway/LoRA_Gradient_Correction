@@ -25,10 +25,10 @@ def build_lora_optimizer(cfg, layers):
     raise ValueError(cfg.optimizer)
 
 
-def lora_update(cfg, layers, optimizer, states):
-    """Gradients are already in .grad (accumulated if grad_accum > 1)."""
-    for layer, state in zip(layers, states):
-        correct_(layer, cfg.method, cfg.delta, state)
+def lora_update(cfg, layers, optimizer, state):
+    """Gradients are already in .grad (accumulated if grad_accum > 1).
+    `state` is a dict that lives as long as the run."""
+    correct_(layers, cfg.method, cfg.delta, state)
     if cfg.clip_norm > 0:
         torch.nn.utils.clip_grad_norm_([p for l in layers for p in (l.A, l.B)], cfg.clip_norm)
     optimizer.step()
