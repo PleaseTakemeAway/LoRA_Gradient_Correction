@@ -13,7 +13,7 @@ base: {optimizer: adamw, rank: 8, alpha: 8, delta: 1.0e-6, batch_size: 32, head_
        max_len: 256, warmup_ratio: 0.06, eval_every: 250, log_every: 50, diag_every: 250}
 grid:
   task: [rte, mrpc, cola, stsb]
-  rank: [2, 4, 16, 32, 64]
+  rank: [2, 32]     # with main.yaml (r=8) a 3-point rank axis; add 4, 16, 64 to extend (finished runs are skipped)
 alpha_equals_rank: true
 task_steps: {rte: 3000, mrpc: 3000, cola: 5000, stsb: 4000}
 methods:
