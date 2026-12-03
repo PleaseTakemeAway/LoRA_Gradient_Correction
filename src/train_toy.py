@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import yaml
 
-from .diagnostics import enable_full_grad, layer_diagnostics
+from .diagnostics import enable_full_grad, layer_diagnostics, step_alignment
 from .lora import LoRALinear
 from .step import build_lora_optimizer, lora_update
 from .toy import make_problem, mse
@@ -55,15 +55,17 @@ def run(cfg: RunConfig, out_path):
         loss.backward()
         loss_val = loss.item()
         if diag:
-            d = layer_diagnostics(layer, cfg.delta)
+            d = layer_diagnostics(layer, cfg.delta, cfg.lr_ratio)
+            g_full, w_before = layer.weight.grad.clone(), layer.delta_weight()
             enable_full_grad(layers, False)
-            log.log("diag", step=step, layer=0, **d)
         if not math.isfinite(loss_val) or loss_val > 1e12:
             diverged = True
             timer.stop(count=False)
             break
         lora_update(cfg, layers, opt, states)
         timer.stop(count=not diag)
+        if diag:
+            log.log("diag", step=step, layer=0, **d, **step_alignment(layer, w_before, g_full))
         if step % cfg.log_every == 0 or step == 1:
             log.log("step", step=step, loss=loss_val, time=timer.total)
         if step % cfg.eval_every == 0 or step == cfg.steps:

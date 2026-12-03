@@ -19,8 +19,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from src.utils import is_complete, read_run  # noqa: E402
 
-DIAG_KEYS = ["cos_vanilla", "cos_scaled_gd", "cos_lora_pro", "resid_irreducible",
-             "kappa_BtB", "kappa_AAt", "normA_over_normB", "erank_g"]
+DIAG_KEYS = ["cos_vanilla", "cos_lora_plus", "cos_scaled_gd", "cos_lora_pro",
+             "cos_step", "err_step", "resid_irreducible", "rho_r",
+             "rho_2r", "erank_g", "kappa_BtB", "normA_over_normB"]
 LOG_DIAG = {"kappa_BtB", "kappa_AAt", "normA_over_normB"}
 
 
@@ -155,7 +156,7 @@ def main(out):
         have = [r for r in s2 if r["setting"] == sid and r["rows"] and any(x["event"] == "diag" for x in r["rows"])]
         if not have:
             continue
-        fig, axes = plt.subplots(2, 4, figsize=(17, 6.5))
+        fig, axes = plt.subplots(3, 4, figsize=(17, 9.5))
         for ax, key in zip(axes.flat, DIAG_KEYS):
             for lab in labels:
                 per_run = []

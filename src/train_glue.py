@@ -18,7 +18,7 @@ import yaml
 from scipy.stats import pearsonr
 from sklearn.metrics import matthews_corrcoef
 
-from .diagnostics import enable_full_grad, layer_diagnostics
+from .diagnostics import enable_full_grad, layer_diagnostics, step_alignment
 from .lora import inject_lora
 from .step import build_lora_optimizer, lora_update
 from .utils import JsonlLogger, RunConfig, StepTimer, config_from_dict, peak_memory_mb, set_seed
@@ -143,8 +143,8 @@ def run(cfg: RunConfig, out_path):
             timer.stop(count=False)
             break
         if diag:
-            for li, l in zip(cfg.diag_layers, diag_layers):
-                log.log("diag", step=step, layer=li, **layer_diagnostics(l, cfg.delta))
+            pre = [(layer_diagnostics(l, cfg.delta, cfg.lr_ratio), l.weight.grad.clone(), l.delta_weight())
+                   for l in diag_layers]
             enable_full_grad(diag_layers, False)
         lora_update(cfg, layers, opt, states)    # correction happens once, after accumulation
         opt_head.step()
@@ -152,6 +152,9 @@ def run(cfg: RunConfig, out_path):
         for s in scheds:
             s.step()
         timer.stop(count=not diag)
+        if diag:
+            for li, l, (d, g_full, w_before) in zip(cfg.diag_layers, diag_layers, pre):
+                log.log("diag", step=step, layer=li, **d, **step_alignment(l, w_before, g_full))
         if step % cfg.log_every == 0 or step == 1:
             log.log("step", step=step, loss=loss_val, time=timer.total, lr=scheds[0].get_last_lr()[0])
         if step % cfg.eval_every == 0 and step != cfg.steps:

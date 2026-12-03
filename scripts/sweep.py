@@ -46,6 +46,8 @@ def settings(sw):
 def make_row(sw, stage, sid, over, label, mover, lr, seed):
     d = {**sw["base"], **over, **{k: v for k, v in mover.items() if k != "lr"}}
     d.setdefault("method", label)
+    if sw.get("alpha_equals_rank"):
+        d["alpha"] = float(d["rank"])       # s = 1 at every rank
     if "task_steps" in sw:
         d["steps"] = sw["task_steps"][d["task"]]
     d.update(lr=float(lr), seed=seed, entry=sw["entry"])
