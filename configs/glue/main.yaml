@@ -1,0 +1,22 @@
+# RoBERTa-base, LoRA r=8 alpha=8 on attention query/value, AdamW, 4 small GLUE tasks.
+# Corrected gradients are fed to AdamW (scaled_gd, lora_pro); lora_pro_eqadam is
+# Algorithm 2 of the LoRA-Pro paper (Adam moments on the equivalent gradient).
+# LR grids: same number of points and same spacing per method, centre moved.
+name: glue_main
+entry: glue
+select: {metric: val_metric, mode: max}
+report: [test_metric]
+curve: {key: val_metric, log: false}
+stage1_seed: 0
+stage2_seeds: [0, 1, 2]
+base: {optimizer: adamw, rank: 8, alpha: 8, delta: 1.0e-6, batch_size: 32, head_lr: 5.0e-4,
+       max_len: 256, warmup_ratio: 0.06, eval_every: 250, log_every: 50, diag_every: 250}
+grid:
+  task: [rte, mrpc, cola, stsb]
+task_steps: {rte: 3000, mrpc: 3000, cola: 5000, stsb: 4000}
+methods:
+  vanilla:         {lr: [1.0e-4, 2.0e-4, 5.0e-4, 1.0e-3, 2.0e-3]}
+  lora_plus:       {lr: [2.0e-5, 5.0e-5, 1.0e-4, 2.0e-4, 5.0e-4], lr_ratio: 16}
+  scaled_gd:       {lr: [2.0e-4, 5.0e-4, 1.0e-3, 2.0e-3, 5.0e-3]}
+  lora_pro:        {lr: [2.0e-4, 5.0e-4, 1.0e-3, 2.0e-3, 5.0e-3]}
+  lora_pro_eqadam: {lr: [2.0e-5, 5.0e-5, 1.0e-4, 2.0e-4, 5.0e-4]}

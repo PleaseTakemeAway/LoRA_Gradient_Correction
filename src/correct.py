@@ -26,10 +26,18 @@ def equivalent_gradient(A, B, s, gA, gB):
     return s * (B @ gA + gB @ A)
 
 
-def _grams(A, B, delta):
+def _gram_inverses(A, B, delta):
+    """(B^T B + delta I)^-1 and (A A^T + delta I)^-1 in float64.
+
+    The r x r factorisations run on the CPU: GPU dense solvers cost about a
+    millisecond per call whatever the size, which for dozens of layers would
+    dominate the step. Only the two r x r matrices cross the device boundary."""
     A64, B64 = A.double(), B.double()
-    I = torch.eye(A.shape[0], device=A.device, dtype=torch.float64)
-    return B64.T @ B64 + delta * I, A64 @ A64.T + delta * I
+    I = torch.eye(A.shape[0], dtype=torch.float64)
+    P = (B64.T @ B64).cpu() + delta * I
+    Q = (A64 @ A64.T).cpu() + delta * I
+    Pi, Qi = torch.linalg.inv(P), torch.linalg.inv(Q)
+    return P, Q, Pi.to(A.device), Qi.to(A.device)
 
 
 def solve_sylvester_psd(P, Q, C):
@@ -42,14 +50,15 @@ def solve_sylvester_psd(P, Q, C):
 def _lora_pro(A, B, s, gA, gB, delta, project=True, sylvester=False):
     """Thm 2.1 (X = 0) and optionally Thm 2.3 (X from the Sylvester equation).
     project=False drops the (I - P_B) factor, which gives scaled GD."""
-    BtB, AAt = _grams(A, B, delta)
+    P, Q, Pi, Qi = _gram_inverses(A, B, delta)
     B64, A64 = B.double(), A.double()
-    nA = torch.linalg.solve(BtB, gA.double()) / s**2
-    nB = torch.linalg.solve(AAt, gB.double().T).T / s**2
+    nA = Pi @ gA.double() / s**2
+    nB = gB.double() @ Qi / s**2
     if project:
-        nB = nB - B64 @ torch.linalg.solve(BtB, B64.T @ nB)
+        nB = nB - B64 @ (Pi @ (B64.T @ nB))
     if sylvester:
-        X = solve_sylvester_psd(BtB, AAt, -nA @ A64.T)   # rhs = -(1/s^2)(B^T B)^-1 gA A^T
+        C = -(nA @ A64.T).cpu()                          # rhs = -(1/s^2)(B^T B)^-1 gA A^T
+        X = solve_sylvester_psd(P, Q, C).to(A.device)
         nA = nA + X @ A64
         nB = nB - B64 @ X
     return nA.to(gA.dtype), nB.to(gB.dtype)
