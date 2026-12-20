@@ -1,107 +1,229 @@
-# lora-gradcorr
+# LoRA Gradient Correction
 
-LoRA gradient 보정 방법(vanilla / LoRA+ / scaled GD / LoRA-Pro) 비교. 방법 간 차이는 `src/correct.py`의
-gradient 변환 함수 하나에만 있고, 모델·데이터·optimizer·scheduler 코드는 모두 공유한다.
+Comparison of LoRA gradient-correction methods (vanilla, LoRA+, scaled GD, LoRA-Pro) on a low-rank matrix regression toy problem and four GLUE tasks.
+The methods differ in the gradient transform in `src/correct.py`, plus parameter-group LR scaling (`lora_plus`) and the `lora_pro_eqadam` plain-SGD outer step in `src/step.py`; model, data, loss, and scheduler code is shared.
 
-상태 (2026-12-03): M0–M5 완료. GLUE sweep 320 run(r=8 160, rank 축 160) 누락 0. M3(vanilla 재현)은 RTE·CoLA에서 부분 미달.
+Repository: https://github.com/PleaseTakemeAway/LoRA_Gradient_Correction
 
-## 설치
+## Repository Layout
+
+```
+src/
+  correct.py        gradient transforms, one per method
+  lora.py           LoRA layer (scale, init, dropout) and injection into a model
+  step.py           optimizer construction (LoRA+ LR groups, plain SGD for lora_pro_eqadam) and the fixed update order
+  diagnostics.py    per-layer diagnostics (chain-rule error, cosines, spectrum)
+  toy.py            low-rank matrix regression problem
+  train_toy.py      toy training entry point
+  train_glue.py     GLUE training entry point (RoBERTa, LoRA on query/value)
+  utils.py          RunConfig, run_id hash, seeding, JSONL logging, timing, memory
+configs/
+  toy/              base, xcond, noise_batch, d256, adamw, delta, smoke
+  glue/             main (r=8, 4 tasks), rank (r=2 and 32, MRPC and STS-B), smoke
+scripts/
+  sweep.py          two-stage sweep runner
+  aggregate.py      runs -> summary.md, summary.json, figs/
+  analyze_slides.py GLUE stage-2 analysis -> results/slides/
+  bench_overhead.py serial step-time and memory benchmark -> results/overhead.md
+tests/
+  test_correct.py   formula checks in float64
+results/
+  toy_*/, glue_*/   manifest_stage{1,2}.jsonl, selection.json, summary.{md,json}, figs/
+  slides/           slides.md, analysis3_points.json, figs/
+  overhead.md       serial cost table
+```
+
+## Installation
+
+Python 3.12 and [uv](https://github.com/astral-sh/uv):
 
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install --python .venv/bin/python transformers==4.46.2 datasets==2.19.1 pyyaml matplotlib pytest scipy scikit-learn numpy
+uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-## 재현 명령어
+`requirements.txt` pins `torch==2.10.0`, `transformers==4.46.2`, `datasets==2.19.1`, `pyyaml==6.0.4`, `matplotlib==3.11.2`, `pytest==9.2.0`, `scipy==1.18.1`, `scikit-learn==1.9.1`, `numpy==2.5.5`.
+
+Tested on Python 3.12, Intel Xeon 6520P, NVIDIA RTX PRO 6000 Blackwell.
+
+## Reproducing Results
+
+Unit tests (16 tests in float64: formulas, batched vs per-layer correction, run reproducibility):
 
 ```bash
-.venv/bin/python -m pytest tests -q                                   # 수식 검증 (16개)
-.venv/bin/python scripts/sweep.py configs/toy/base.yaml --stage all --workers 48   # toy sweep (CPU, 수 분)
-.venv/bin/python scripts/aggregate.py results/toy_base                # -> results/toy_base/summary.md, figs/
-.venv/bin/python scripts/sweep.py configs/glue/main.yaml --stage all --workers 8 --gpus 6,7
-.venv/bin/python scripts/aggregate.py results/glue_main
-CUDA_VISIBLE_DEVICES=6 .venv/bin/python scripts/bench_overhead.py     # 방법별 step 비용 (직렬 측정)
+.venv/bin/python -m pytest tests -q
 ```
 
-`sweep.py`는 2단계다. Stage 1은 seed 1개로 방법마다 LR 5점, stage 2는 validation 기준 최적 LR에서 seed 3개.
-방법마다 LR 후보 수가 같지 않으면 assert로 실패한다. 완료된 run(JSONL 마지막 줄이 `final`)은 건너뛴다.
-run 하나는 `results/<sweep>/runs/<run_id>.jsonl`이고 첫 줄에 config, git commit, seed가 들어 있다.
+Smoke runs (one toy run on CPU, one short RTE run on GPU):
 
-## 방법과 수식
+```bash
+.venv/bin/python -m src.train_toy --config configs/toy/smoke.yaml --out results/smoke/run.jsonl
+.venv/bin/python -m src.train_glue --config configs/glue/smoke.yaml --out results/smoke/glue.jsonl --device cuda
+```
 
-$W = W_0 + sBA$, $g = \partial L/\partial W$, $g^A = sB^\top g$, $g^B = s\,gA^\top$, equivalent gradient $\tilde g = s(Bg^A + g^BA)$.
+Toy sweeps (CPU; set `--workers` to the number of cores to use):
 
-| method | 변환 | $\tilde g$ |
+```bash
+for s in base xcond noise_batch d256 adamw delta; do
+  .venv/bin/python scripts/sweep.py configs/toy/$s.yaml --stage all --workers 48
+  .venv/bin/python scripts/aggregate.py results/toy_$s
+done
+```
+
+GLUE sweeps (workers are assigned round-robin to the GPUs listed in `--gpus`):
+
+```bash
+.venv/bin/python scripts/sweep.py configs/glue/main.yaml --stage all --workers 8 --gpus 0,1
+.venv/bin/python scripts/sweep.py configs/glue/rank.yaml --stage all --workers 8 --gpus 0,1
+.venv/bin/python scripts/aggregate.py results/glue_main
+.venv/bin/python scripts/aggregate.py results/glue_rank
+.venv/bin/python scripts/analyze_slides.py results/glue_main results/glue_rank
+```
+
+Serial cost benchmark (one method at a time on one GPU):
+
+```bash
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/bench_overhead.py
+```
+
+Sweep protocol (`scripts/sweep.py`):
+
+- Stage 1: seed 0, 5 learning rates per method, for every setting in the grid.
+- Stage 2: the learning rate with the best stage-1 validation metric, seeds `[0, 1, 2]`.
+- Every method gets the same number of LR candidates; the script asserts this and fails otherwise.
+- A run whose JSONL ends in a `final` event is complete and is skipped on rerun.
+- Selection metric: `val_logauc` (mean $\log_{10}$ validation loss over the run) for toy, final `val_metric` for GLUE. Final toy validation loss alone ties every LR that reaches the noise floor.
+- GLUE: the test split is evaluated once, at the end of each run (`load_data` tokenizes it at startup).
+
+Each run is `results/<sweep>/runs/<run_id>.jsonl`; the first line holds the config, git commit, and seed. `results/*/runs/` and `results/*/logs/` are gitignored and are regenerated by running the sweeps. The tracked manifests, `selection.json`, summaries, and figures are the outputs of the runs reported below.
+
+## Methods
+
+$W = W_0 + sBA$, $g = \partial L/\partial W$, $g^A = sB^\top g$, $g^B = s\,gA^\top$. The equivalent gradient of an update $(g^A, g^B)$ is $\tilde g = s(Bg^A + g^BA)$. $P_B = B(B^\top B)^{-1}B^\top$, $P_A = A^\top(AA^\top)^{-1}A$.
+
+| method | transform | $\tilde g$ |
 |---|---|---|
-| `vanilla` | 없음 | $s^2(BB^\top g + gA^\top A)$ |
-| `lora_plus` | 없음, $B$의 LR만 `lr_ratio`배 | |
+| `vanilla` | none | $s^2(BB^\top g + gA^\top A)$ |
+| `lora_plus` | none; LR of $B$ is `lr_ratio` $=\lambda$ times the LR of $A$ ($\lambda = 16$ in all sweeps) | $s^2(BB^\top g + \lambda\, gA^\top A)$ |
 | `scaled_gd` | $g^A \leftarrow \tfrac{1}{s^2}(B^\top B+\delta I)^{-1}g^A$, $g^B \leftarrow \tfrac{1}{s^2}g^B(AA^\top+\delta I)^{-1}$ | $P_Bg + gP_A$ |
-| `lora_pro` | 위에 더해 $g^B \leftarrow (I-P_B)g^B$ | $P_Bg + gP_A - P_BgP_A$ |
-| `lora_pro_x` | `lora_pro`에 $+XA$, $-BX$ ($X$는 Sylvester 방정식의 해) | `lora_pro`와 같음 |
-| `lora_pro_eqadam` | 논문 Algorithm 2: Adam moment를 $m\times n$ 크기의 $\tilde g$에 유지 | |
+| `lora_pro` | `scaled_gd`, then $g^B \leftarrow (I-P_B)g^B$ | $P_Bg + gP_A - P_BgP_A$ |
+| `lora_pro_x` | `lora_pro`, then $g^A \leftarrow g^A + XA$, $g^B \leftarrow g^B - BX$, with $X$ from a Sylvester equation | same as `lora_pro` |
+| `lora_pro_eqadam` | Adam moments and bias correction on the $m \times n$ `lora_pro` $\tilde g$, giving $\hat g$; then `lora_pro_x` applied to $(sB^\top\hat g,\ s\hat gA^\top)$; plain SGD step on $A$, $B$ | $P_B\hat g + \hat gP_A - P_B\hat gP_A$ |
 
-논문(LoRA-Pro, arXiv 2407.18242v3) 본문과 대조한 결과:
+The $\tilde g$ column is exact at $\delta = 0$. In the code every inverse and projector uses the damped Gram matrices.
 
-- Thm 2.1의 닫힌 형태는 위 `lora_pro` 행과 같고, $X$는 임의다.
-- Thm 2.3: $X$는 $B^\top BX + XAA^\top = -\tfrac{1}{s^2}(B^\top B)^{-1}g^A A^\top$의 해. `tests/test_correct.py::test_3b`가 이 식과 최소성을 수치로 확인한다.
-- Algorithm 2(AdamW)는 $\tilde g$에 대해 moment와 bias correction을 적용한 뒤 다시 닫힌 형태에 넣는다. `lora_pro_eqadam`이 이것이다.
-- 논문은 $B=0$ 초기화에서 $B^\top B$가 특이행렬이 되는 문제의 처리(damping 등)를 적지 않았다. 공식 코드의 해당 부분은 확인하지 못했다. 여기서는 $\delta I$를 더하고 $\delta$를 hyperparameter로 보고한다.
-- 논문의 GLUE 실험은 T5-base, 모든 linear에 LoRA, $r=8$, $\alpha=16$이다. 이 repo의 GLUE 설정(RoBERTa-base, query/value)과 다르므로 논문 수치와 직접 비교할 수 없다.
+Comparison with LoRA-Pro (arXiv:2407.18242v3):
 
-고정한 것: backward → 보정 → clipping(기본 꺼짐) → step 순서, $A$·$B$의 weight decay 0, LoRA dropout 0.
-$r\times r$ 연산은 float64로 하고, 같은 shape의 layer를 쌓아 한 번에 처리한다.
+- Thm 2.1: the closed form is the `lora_pro` row; $X$ is free.
+- Thm 2.3: $X$ solves $B^\top BX + XAA^\top = -\tfrac{1}{s^2}(B^\top B)^{-1}g^AA^\top$. `tests/test_correct.py::test_3b_sylvester_x_is_the_papers_minimiser` checks this equation and the minimality of $X$ numerically.
+- Algorithm 2 (AdamW variant) keeps Adam moments on the full $m \times n$ $\tilde g$ and feeds the result back into the closed form. This is `lora_pro_eqadam`.
+- $B = 0$ at initialization makes $B^\top B$ singular. The paper text does not say how this is handled; the official code was not checked. Here $\delta I$ is added to both Gram matrices and $\delta$ is reported as a hyperparameter.
+- The paper's GLUE experiments use T5-base with LoRA on all linear layers. This repository uses RoBERTa-base with LoRA on attention query/value, so the numbers are not directly comparable.
 
-## 테스트 (M1)
+Fixed across methods:
 
-`tests/test_correct.py`, float64, 16개 통과. 계획서의 6개(chain rule, scaled GD, LoRA-Pro, 최적성, rescaling 불변성, 재현성)에
-더해 Sylvester $X$, $B=0$에서의 damping, Algorithm 2의 첫 step, batched 보정과 layer별 보정의 일치를 검사한다.
+- Update order: `backward -> correct_ -> clip (off by default) -> step`.
+- Weight decay 0 on $A$ and $B$; LoRA dropout 0.
+- All $r \times r$ algebra in float64, cast back to the parameter dtype.
+- Layers of equal shape and scale are stacked and corrected in one batched call; inverses use `torch.linalg.inv_ex`.
+- GLUE classifier head: separate AdamW at a peak LR of $5 \times 10^{-4}$ under the shared warmup/linear-decay schedule, never corrected.
 
-## Toy 결과 (M2)
+## Summary of Results
 
-$y = W^\ast x + \varepsilon$, $W^\ast = W_0 + \Delta$, $\mathrm{rank}(\Delta)=4$, $d=64$, 300 step. 6개 sweep, 1,341 run, 누락 0.
-LR 선택 기준은 전체 구간의 평균 $\log_{10}$ validation loss(`val_logauc`)다. 최종 validation loss만 쓰면 noise floor에
-도달한 LR들이 동률이 되어 선택이 무의미해졌기 때문에 바꿨다.
+Full tables and figures: `results/*/summary.md`, `results/*/figs/`, `results/slides/slides.md`, `results/overhead.md`.
 
-SGD, full batch, `toy_base`에서 $\|sBA-\Delta\|_F/\|\Delta\|_F \le 0.01$까지 걸린 step (seed 3개 평균, eval 간격 5):
+### (a) Toy, SGD
 
-| $\kappa(\Delta)$ | rank | vanilla | lora_plus | scaled_gd | lora_pro |
-|---|---|---|---|---|---|
-| 1 | 4 | 20 | 33 | 15 | 5 |
-| 1 | 16 | 15 | 15 | 15 | 5 |
-| 10 | 4 | 도달 못함 | 도달 못함 | 15 | 5 |
-| 10 | 8 | 290 (seed 2개는 도달 못함) | 도달 못함 | 15 | 5 |
-| 100 | 4 | 도달 못함 | 도달 못함 | 13 | 5 |
-| 100 | 16 | 도달 못함 | 도달 못함 | 13 | 5 |
+$y = W^\ast x + \varepsilon$, $W^\ast = W_0 + \Delta$, $\mathrm{rank}(\Delta) = 4$, $d = 64$, 300 steps, $\delta = 10^{-6}$. Six toy sweeps: 1,376 manifest entries (1,204 per-sweep run files; 1,141 globally distinct run IDs across the 6 sweeps due to overlapping baseline settings), 0 missing.
 
-- vanilla는 $\Delta$가 잘 조건화된 경우($\kappa=1$) 수렴한다. $\kappa$가 커지면 300 step 안에 수렴하지 못한다.
-- scaled GD와 LoRA-Pro의 수렴 step 수는 $\kappa(\Delta)$와 rank에 거의 무관하다.
-- `lora_pro_x`는 `lora_pro`와 사실상 같은 곡선이다 (SGD에서 $X$는 $\tilde g$를 바꾸지 않는다).
-- `lora_plus`(ratio 16)는 rank 16에서 최적 LR이 grid 상단 경계였다. 이 조건의 LoRA+ 수치는 과소평가일 수 있다.
-- 입력 공분산이 나쁘면($\kappa(\Sigma)=100$) 보정 방법도 느려진다: scaled GD는 seed 3개 중 1개만 260 step에 도달 (`toy_xcond`).
-- mini-batch와 noise가 커지면 방법 간 차이가 줄어든다 (`toy_noise_batch`).
-- $d=256$에서도 같은 양상이다 (`toy_d256`).
+Steps to $\lVert sBA - \Delta\rVert_F / \lVert\Delta\rVert_F \le 0.01$ in `toy_base` (full batch, 3-seed mean, evaluated every 5 steps; "never" = not reached in 300 steps by any seed; † = selected LR at the grid edge):
 
-AdamW (`toy_adamw`): 보정한 gradient를 AdamW에 넣으면 이점이 줄고 일정하지 않다. `lora_pro`는 rank 8에서 vanilla보다
-느린 경우가 있었다. 논문의 Algorithm 2(`lora_pro_eqadam`)는 네 조건 모두에서 73–92 step으로 가장 빨랐다.
-같은 조건에서 optimizer step 이후 실제 $\Delta W$와 $-g$의 cosine은 모든 방법이 0.33–0.42로 비슷했다
-(raw 방향의 cosine은 vanilla 0.71, LoRA-Pro 1.00). 즉 AdamW 아래에서는 raw gradient의 정렬도가 실제 update의 정렬도를 말해주지 않는다.
+| $\kappa(\Delta)$ | rank | vanilla | lora_plus | scaled_gd | lora_pro | lora_pro_x |
+|---|---|---|---|---|---|---|
+| 1 | 4 | 20 | 33 | 15 | 5 | 5 |
+| 1 | 8 | 25 | 33 | 15 | 5 | 5 |
+| 1 | 16 | 15 | 15† | 15 | 5 | 5 |
+| 10 | 4 | never | never | 15 | 5 | 5 |
+| 10 | 8 | 290 (1 of 3 seeds) | never | 15 | 5 | 5 |
+| 10 | 16 | 120 | 215† | 15 | 5 | 5 |
+| 100 | 4 | never | never | 13 | 5 | 5 |
+| 100 | 8 | never | never | 15 | 5 | 5 |
+| 100 | 16 | never | never† | 13 | 5 | 5 |
 
-$\delta$ (`toy_delta`): $10^{-12}$–$10^{-6}$에서는 결과가 같다. $r > r^\ast$(rank 16)에서는 $\delta=10^{-3}$ 이상이
-최종 오차를 약 30% 낮췄다 (0.00070 → 0.00049). $\delta=1$은 수렴을 늦춘다 (5 → 37 step).
+- `toy_xcond` ($r = 8$, $\kappa(\Delta) = 10$): at input covariance $\kappa(\Sigma) = 10$, `scaled_gd` takes 32 steps and `lora_pro` 38; at $\kappa(\Sigma) = 100$ each reaches the threshold in 1 of 3 seeds (260 and 285 steps). Vanilla and LoRA+ never reach it at either value.
+- `toy_noise_batch`: at noise 0.01, `scaled_gd` / `lora_pro` take 15 / 5 steps at full batch and 15 / 20 at batch 256; at batch 32 no method reaches the threshold. At noise 0.1 no method reaches it at any batch size.
+- `toy_d256` ($d = 256$): `scaled_gd` 15 steps, `lora_pro` 5 steps at $\kappa(\Delta) = 10$ and $100$; vanilla and LoRA+ never.
+- `toy_delta`: $\delta \in [10^{-12}, 10^{-6}]$ gives the same steps-to-threshold and final errors within 2%. With $B = 0$ init at over-parameterized $r = 16$, $\delta \ge 10^{-3}$ lowers the final error by about 30% (`lora_pro`: 0.00070 at $10^{-6}$, 0.00050 at $10^{-3}$, 0.00049 at $10^{-1}$). $\delta = 1$ slows `lora_pro` from 5 to 37 steps at $r = 16$ and to 208 steps at $r = 4$.
 
-진단량과 테스트의 일관성: 진단 기록 33,817건에서 chain rule 오차 최대 $6\times10^{-16}$.
-$\delta \le 10^{-6}$인 29,145건 중 LoRA-Pro의 cosine이 다른 방법보다 낮은 경우는 7건이며 원인은 확인하지 않았다.
+Toy ms/step values were measured with 48 concurrent processes and are not used for cost comparison.
 
-toy의 ms/step은 48개 프로세스를 동시에 돌린 값이라 비용 비교에 쓰지 않는다.
+### (b) Toy, AdamW
 
-전체 표와 그림: `results/toy_*/summary.md`, `results/toy_*/figs/`.
+Steps to the same threshold in `toy_adamw` (3-seed mean over the seeds that reached it; † = selected LR at the grid edge):
 
-## 비용
+| $\kappa(\Delta)$ | rank | vanilla | lora_plus | scaled_gd | lora_pro | lora_pro_x | lora_pro_eqadam |
+|---|---|---|---|---|---|---|---|
+| 10 | 4 | 193 | 185 (2 of 3) | 90 | 105 | 100 | 78 |
+| 10 | 8 | 93 | 112 | 123 | 140† | never | 73 |
+| 100 | 4 | 185† | never | 113 | 150 | 137 | 92 |
+| 100 | 8 | 123† | 245 (2 of 3) | 167† | 248 (2 of 3) | 265 (1 of 3) | 73 |
 
-`scripts/bench_overhead.py`, MRPC, RoBERTa-base, $r=8$, batch 32, bf16, 한 번에 하나씩 300 step:
+`lora_pro_eqadam` reaches the threshold in 73–92 steps in all four settings. Corrected gradients fed directly to AdamW (`scaled_gd`, `lora_pro`, `lora_pro_x`) are faster than vanilla at $r = 4$ and slower than vanilla at $r = 8$.
 
-| method | ms/step | vanilla 대비 | peak GPU MB |
+Early-step cosines at $\kappa(\Delta) = 10$, $r = 8$ (stage-2 runs, mean over 3 seeds and diagnostic steps $10 \le \text{step} \le 60$, the shared pre-convergence window before fast methods such as `lora_pro_eqadam` reach the threshold around step 73–92):
+
+| | vanilla | scaled_gd | lora_pro | lora_pro_eqadam |
+|---|---|---|---|---|
+| raw $\cos(\tilde g, g)$, before the optimizer | 0.647 | 0.949 | 1.000 | 0.999 |
+| post-step $\cos(-\Delta W, g)$ | 0.322 | 0.325 | 0.314 | 0.342 |
+
+Raw alignment ranges from 0.647 to 1.000 across methods; alignment of the realized weight change is 0.31–0.34 for all four. For `lora_pro_eqadam` the raw row is the `lora_pro` direction that enters its moments.
+
+### (c) GLUE
+
+Setup: RoBERTa-base, LoRA on attention query/value (24 layers), $\alpha = r$ ($s = 1$), AdamW, batch 32, max length 256, 6% warmup then linear decay, bf16 autocast, $\delta = 10^{-6}$. Steps: RTE 3000, MRPC 3000, CoLA 5000, STS-B 4000. Metrics: accuracy (RTE, MRPC), MCC (CoLA), Pearson (STS-B).
+
+Splits (`SPLIT_SEED=1234`): 10% of the official train set is held out as validation for LR selection; the official dev set is the test set, evaluated once, at the end of each run.
+
+| task | train | val | test |
+|---|---|---|---|
+| RTE | 2241 | 249 | 277 |
+| MRPC | 3302 | 366 | 408 |
+| CoLA | 7696 | 855 | 1043 |
+| STS-B | 5175 | 574 | 1500 |
+
+Runs: 320 manifest entries (280 unique runs), 0 missing. `glue_main` covers 4 tasks at $r = 8$; `glue_rank` covers MRPC and STS-B at $r = 2$ and $32$.
+
+Stage-2 test metric, mean ± std over 3 seeds, ×100 († = selected LR at the grid edge):
+
+| task | rank | vanilla | lora_plus | scaled_gd | lora_pro | lora_pro_eqadam |
+|---|---|---|---|---|---|---|
+| cola | 8 | 59.5 ± 0.6 | 60.2 ± 1.4 | 59.2 ± 0.8 | 59.0 ± 0.5 | 59.8 ± 0.7 |
+| rte | 8 | 76.3 ± 2.6 | 74.8 ± 0.8 | 76.5 ± 0.4 | 76.5 ± 1.6 | 76.2 ± 1.7 |
+| mrpc | 2 | 87.9 ± 1.2 | 87.8 ± 1.5 | 87.8 ± 0.7 | 88.0 ± 1.3 | 87.7 ± 1.2 |
+| mrpc | 8 | 88.6 ± 0.9 | 88.1 ± 0.8 | 87.4 ± 0.3 | 87.4 ± 0.7 | 88.3 ± 0.5 |
+| mrpc | 32 | 88.3 ± 0.5 | 88.0 ± 1.3† | 87.9 ± 0.7† | 88.2 ± 0.7 | 88.3 ± 0.7 |
+| stsb | 2 | 90.2 ± 0.3† | 90.0 ± 0.2† | 90.4 ± 0.2† | 90.5 ± 0.3† | 90.5 ± 0.0 |
+| stsb | 8 | 90.1 ± 0.2† | 90.5 ± 0.0 | 90.4 ± 0.6† | 90.6 ± 0.1 | 90.2 ± 0.3† |
+| stsb | 32 | 90.6 ± 0.2 | 90.7 ± 0.1 | 90.8 ± 0.2 | 90.3 ± 0.1 | 90.9 ± 0.2 |
+
+Vanilla reproduction pilot (LR $5 \times 10^{-4}$, seed 0, $r = 8$, test = official dev):
+
+| task | steps | this repo | LoRA paper, RoBERTa-base (Hu et al., 2022, Table 2) |
+|---|---|---|---|
+| MRPC (acc) | 3000 | 89.0 | 89.7 |
+| STS-B (Pearson) | 4000 | 90.3 | 91.5 |
+| CoLA (MCC) | 5000 | 57.8 | 63.4 |
+| RTE (acc) | 3000 | 75.5 | 86.6 |
+
+MRPC and STS-B are within about 1 point; CoLA is 5.6 points lower and RTE 11 points lower. The protocols differ: Hu et al. (2022, Appendix D.1) initialized the LoRA modules for MRPC, RTE, and STS-B from an MNLI checkpoint and reported best-epoch medians over 5 seeds, whereas `src/train_glue.py` starts from pretrained `roberta-base` with fresh adapters, holds out 10% of train for validation, trains shorter schedules with a single LR, and reports final-step metrics. The RTE gap was not isolated further beyond these protocol differences. The pilot ran before the sweep and its logs are not kept; the sweep's stage-1 run with the same LR and seed gives 74.7 on RTE.
+
+### (d) Serial overhead
+
+`scripts/bench_overhead.py`: MRPC, RoBERTa-base, $r = 8$, batch 32, bf16, 300 steps, one method at a time (`results/overhead.md`):
+
+| method | ms/step | vs vanilla | peak GPU MiB |
 |---|---|---|---|
 | vanilla | 21.6 | 1.00x | 1665 |
 | lora_plus | 20.3 | 0.94x | 1665 |
@@ -110,53 +232,27 @@ toy의 ms/step은 48개 프로세스를 동시에 돌린 값이라 비용 비교
 | lora_pro_x | 24.0 | 1.11x | 1665 |
 | lora_pro_eqadam | 27.3 | 1.26x | 1770 |
 
-한 번만 측정했고 ±1 ms 정도의 차이는 잡음이다 (0.93x는 실제로 빠르다는 뜻이 아니다).
+Single trial per method; ~1 ms differences are within single-run variance and 0.93x does not establish a speedup over vanilla. `lora_pro_eqadam` shows a +105 MiB measured peak difference and runs at about 1.26x the vanilla step time. Memory is `torch.cuda.max_memory_allocated()` divided by $2^{20}$ (`peak_memory_mb` in `src/utils.py`), so the column labeled `MB` in `results/overhead.md` is in MiB.
 
-## GLUE (M3–M4)
+`scripts/bench_overhead.py` does not set `lr_ratio`, so the `lora_plus` row ran with the default `lr_ratio = 1` instead of the 16 used in the sweeps; that row executed the vanilla settings. `build_lora_optimizer` creates the same two parameter groups (`[A, B]`) for any `lr_ratio`, so the ratio does not change optimizer compute or memory cost.
 
-설정: RoBERTa-base, attention query/value에 LoRA, $r=8$, $\alpha=8$, AdamW, batch 32, max length 256,
-warmup 6% 후 linear decay, classifier head는 AdamW LR $5\times10^{-4}$ 고정(보정 없음).
-공식 train에서 1,000개(또는 10%)를 떼어 validation으로 쓰고 LR은 여기서 고른다.
-공식 validation set을 test로 쓰며 run의 마지막에 한 번만 읽는다.
+### Takeaways
 
-vanilla 재현 pilot (LR $5\times10^{-4}$, seed 0, test = 공식 dev):
+- The logged full gradient satisfies $g^A = sB^\top g$, $g^B = s\,gA^\top$: maximum relative error $6.01 \times 10^{-16}$ over 33,817 toy diagnostic records (float64) and $3.285 \times 10^{-3}$ over 13,020 GLUE diagnostic records (bf16).
+- Under SGD on the toy problem, `scaled_gd` (13–15 steps) and `lora_pro` (5 steps) are insensitive to $\kappa(\Delta)$ and rank. Vanilla does not reach the threshold in 300 steps at $\kappa(\Delta) \ge 10$, except at $r = 16$, $\kappa = 10$ (120 steps) and one seed at $r = 8$, $\kappa = 10$.
+- On GLUE, same-iterate $\cos(\tilde g, g)$ rises from 0.17–0.27 (vanilla) to 0.23–0.52 (`scaled_gd`, `lora_pro`), and the gain grows with rank (MRPC: +0.03 at $r = 2$, +0.25 at $r = 32$). After the AdamW step, $\cos(-\Delta W, g)$ is 0.02–0.12 for every method.
+- Spearman $\rho$ between the test gain over vanilla and the alignment gain is $-0.06$ to $+0.01$ over 96 (task, rank, method, seed) points. No method shows a consistent test gain over vanilla beyond seed variation.
+- 9 of 40 GLUE (task, rank, method) cells selected an LR at the grid edge (7 on STS-B, 2 on MRPC $r = 32$). Those cells may change with a wider grid.
 
-| task | step | 이 repo | LoRA 논문 (RoBERTa-base, 기억에 의한 수치) |
-|---|---|---|---|
-| MRPC (acc) | 3000 | 89.0 | 89.7 |
-| STS-B (Pearson) | 4000 | 90.3 | 91.5 |
-| CoLA (MCC) | 5000 | 57.8 | 63.4 |
-| RTE (acc) | 3000 | 75.5 | 86.6 |
+## Limitations
 
-MRPC, STS-B는 1점 안팎이고 CoLA는 5.6점, RTE는 11점 낮다. 논문 수치는 원문과 대조하지 않았다.
-이 repo는 train의 10%를 validation으로 떼고, 학습 step이 논문보다 짧고(CoLA 약 21 epoch), LR 하나만 돌렸다.
-RTE의 차이가 어디서 오는지는 확인하지 않았다. 따라서 M3의 통과 기준은 MRPC·STS-B에서만 충족했다.
+- The default `lora_pro` feeds the corrected gradient to AdamW. This is not the paper's AdamW variant; the paper's variant is `lora_pro_eqadam`.
+- `lora_pro_eqadam` stores two $m \times n$ moment matrices per layer, $O(mn)$ memory: +105 MiB measured peak difference over the 24 LoRA layers of RoBERTa-base.
+- GLUE covers four small tasks and RoBERTa-base with LoRA on query/value only.
+- 9 of 40 GLUE LR selections are at the grid edge, mostly on STS-B.
+- $\delta = 10^{-6}$ was not tuned on GLUE.
+- Overhead timing is a single trial per method, and its `lora_plus` row ran with `lr_ratio = 1`, not 16.
 
-본 sweep 결과 (stage 2: 선택된 LR × seed 3개, test는 종료 시 1회만 읽음, 평균 ± 표준편차 ×100). 전체 표와 진단은 `results/slides/slides.md`, `results/glue_main/summary.md`, `results/glue_rank/summary.md`.
+## License
 
-| task | rank | vanilla | lora_plus | scaled_gd | lora_pro | lora_pro_eqadam |
-|---|---|---|---|---|---|---|
-| cola | 8 | 59.5 ± 0.6 | 60.2 ± 1.4 | 59.2 ± 0.8 | 59.0 ± 0.5 | 59.8 ± 0.7 |
-| rte | 8 | 76.3 ± 2.6 | 74.8 ± 0.8 | 76.5 ± 0.4 | 76.5 ± 1.6 | 76.2 ± 1.7 |
-| mrpc | 2 | 87.9 ± 1.2 | 87.8 ± 1.5 | 87.8 ± 0.7 | 88.0 ± 1.3 | 87.7 ± 1.2 |
-| mrpc | 8 | 88.6 ± 0.9 | 88.1 ± 0.8 | 87.4 ± 0.3 | 87.4 ± 0.7 | 88.3 ± 0.5 |
-| mrpc | 32 | 88.3 ± 0.5 | 88.0 ± 1.3 | 87.9 ± 0.7 | 88.2 ± 0.7 | 88.3 ± 0.7 |
-| stsb | 2 | 90.2 ± 0.3 | 90.0 ± 0.2 | 90.4 ± 0.2 | 90.5 ± 0.3 | 90.5 ± 0.0 |
-| stsb | 8 | 90.1 ± 0.2 | 90.5 ± 0.0 | 90.4 ± 0.6 | 90.6 ± 0.1 | 90.2 ± 0.3 |
-| stsb | 32 | 90.6 ± 0.2 | 90.7 ± 0.1 | 90.8 ± 0.2 | 90.3 ± 0.1 | 90.9 ± 0.2 |
-
-요약:
-
-- 최종 성능: 어떤 보정 방법도 vanilla 대비 seed 편차를 넘는 일관된 이득이 없다. STS-B에서 +0.2~0.5점 경향, MRPC r=8에서는 scaled_gd·lora_pro가 −1.1점.
-- 같은 iterate에서의 정렬: cos(G, G~)가 vanilla 0.17–0.27 → scaled_gd·lora_pro 0.23–0.52로 오르고 rank가 클수록 차이가 커진다(MRPC r=2 +0.03, r=32 +0.25). lora_pro의 오차는 rank-r 한계(irreducible)와 일치한다. LoRA+는 vanilla보다 낮다(0.09–0.14).
-- AdamW step 이후 실제 ΔW: 모든 방법에서 cos 0.02–0.12. 순서는 유지되나(eqadam > lora_pro ≈ scaled_gd > vanilla) 절대값이 작다.
-- ΔP–ΔE 상관(96점): Spearman −0.06 ~ +0.01. 정렬 개선이 성능 개선을 설명하지 못한다.
-- LR grid 가장자리 선택 9건(STS-B 위주, `selection.json`의 `at_grid_edge`): 해당 셀은 grid를 넓히면 값이 바뀔 수 있다.
-
-재생성: `python scripts/analyze_slides.py results/glue_main results/glue_rank`
-
-## 한계
-
-- 기본 `lora_pro`는 보정한 gradient를 AdamW에 넣는 방식이고 논문의 AdamW 변형과 다르다. 논문 방식은 `lora_pro_eqadam`이다.
-- `lora_pro_eqadam`은 $m\times n$ moment를 layer마다 유지한다. RoBERTa-base의 24개 layer에서는 약 100 MB였다.
-- GLUE는 작은 task 4개와 RoBERTa-base만 다룬다.
+Apache 2.0. See `LICENSE`.

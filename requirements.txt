@@ -1,0 +1,12 @@
+# Tested with Python 3.12. Install torch from the CUDA 12.8 wheel index first:
+#   uv pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
+# then: uv pip install -r requirements.txt
+torch==2.10.0
+transformers==4.46.2
+datasets==2.19.1
+pyyaml==6.0.4
+matplotlib==3.11.2
+pytest==9.2.0
+scipy==1.18.1
+scikit-learn==1.9.1
+numpy==2.5.5

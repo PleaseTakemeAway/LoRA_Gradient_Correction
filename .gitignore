@@ -4,3 +4,7 @@ __pycache__/
 .pytest_cache/
 results/*/runs/
 results/*/logs/
+results/*/stage1.log
+results/*/sweep.log
+results/smoke/
+Team_20_report.pdf
